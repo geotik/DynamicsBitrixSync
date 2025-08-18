@@ -23,6 +23,7 @@
 - `scripts/setup_bitrix.py`: ensures SPA types, creates user fields (company/contact + SPA), creates Incident enums, and upserts mappings into DB.
 - `dynamics_sync/db.py`: SQLite schema and lightweight migrations.
 - `dynamics_sync/bitrix.py`: minimal Bitrix REST client (rate-limited), batch helpers.
+- `app.py`: JSON importer CLI to load Dynamics exports into SQLite.
 
 **Database Schema (SQLite)**
 - `entities`:
@@ -34,12 +35,39 @@
   - id, parent_entity, parent_id, subject, text, crm_createdon, crm_modifiedon, local_modifiedon.
 - `bitrix_field_map`:
   - our_entity, source_field, bitrix_entity, bitrix_type_id, bitrix_field, bitrix_field_type, created_utc, updated_utc.
-  - Stores exact UF codes for SPA fields, e.g. `UF_CRM_16_OLD_ID`, `UF_CRM_16_STATECODE`.
+  - Stores exact UF codes for SPA fields, e.g., `UF_CRM_16_OLD_ID`, `UF_CRM_16_STATECODE`.
 - `bitrix_types`:
   - logical, code, title, type_id, created_utc, updated_utc (SPA catalog and IDs).
 - `bitrix_enum_options`:
   - our_entity, source_field, bitrix_entity, bitrix_type_id, bitrix_field, crm_value, label, bitrix_enum_id, created_utc, updated_utc.
   - Maps Dynamics numeric enum values to Bitrix enum option IDs.
+
+**Data Model Details**
+- `entities`**: one row per CRM record, across all entity types.
+  - `id`: CRM GUID (primary key).
+  - `entity`: logical name (e.g., `account`, `contact`, `incident`, `new_urzdzenie`).
+  - `data`: original JSON for the row (flattened as a string).
+  - `crm_createdon` / `crm_modifiedon`: timestamps from the source JSON.
+  - `local_modifiedon`: timestamp when the DB row was last changed.
+  - `bitrix_id` / `bitrix_last_sync`: placeholders for Bitrix mapping (unused yet).
+- `entity_references`**: flexible link table for any `*id` field where the JSON value is an object with `{id, logicalName, name}`.
+  - One row per reference field, unique by `(from_entity, from_id, field)`.
+- `notes`**: notes attached to parent records.
+  - Supports files like `notes_account_*.json`, `notes_incident_*.json`, etc.
+- `bitrix_field_map`:
+  - Purpose: central map for translating Dynamics attributes to Bitrix fields.
+  - Keys: `our_entity` + `source_field` (unique).
+  - Important: `bitrix_field` stores the exact Bitrix UF code for SPA (e.g., `UF_CRM_<typeId>_DESCRIPTION`). For Company/Contact it stores the user field code (e.g., `UF_CRM_OLD_ID`).
+  - Usage: build Bitrix payloads by looking up each Dynamics field’s UF code and field type.
+- `bitrix_types`:
+  - Purpose: cache SPA metadata to avoid listing types repeatedly.
+  - Fields: `logical` (e.g., `incident`), `code` (Bitrix symbolic code), `type_id` (Bitrix SPA id), `title` (Bitrix name).
+  - Usage: `type_id` is required to compute SPA UF codes (`UF_CRM_<typeId>_*`) and to call SPA item APIs.
+- `bitrix_enum_options`:
+  - Purpose: translate Dynamics integer codes to Bitrix enum option IDs for SPA list fields.
+  - Keys: `our_entity`, `source_field`, `crm_value` (unique).
+  - Fields: `label` (human label in Bitrix), `bitrix_enum_id` (the option id to send in payloads), `bitrix_field` (exact UF code).
+  - Usage: when syncing, convert a Dynamics enum value (e.g., `statecode=1`) using a lookup into this table, then set `fields[UF_CODE] = bitrix_enum_id` in Bitrix.
 
 **Where Mappings Live**
 - SPA Incident fields:
@@ -104,9 +132,24 @@
 - Enumeration multiplicity cannot be changed after creation.
 - Store timestamps in UTC ISO (`YYYY-MM-DDTHH:MM:SSZ`).
 
-**Command Cheat Sheet**
+**Importer behavior**
+- Reads all `*.json` in `--json-dir`.
+- For entity files, uses `logicalName` from payload (or filename prefix) for `entity`.
+- Upserts rows:
+  - Inserts when `id` not present.
+  - Updates only if incoming `crm_modifiedon` is newer than stored, or payload differs when no `modifiedon` is provided.
+  - Always updates references for fields whose JSON values look like lookup objects.
+- Notes are upserted by `NoteId` with the same newer-modified rule.
+- Handles UTF-8 and UTF-8 with BOM JSON files.
+
+**Scripts & Commands**
 - Ensure setup and mappings:
   - `BITRIX_WEBHOOK_URL=... python scripts/setup_bitrix.py`
+  - What it does: ensures SPA types exist; adds Company/Contact user fields; adds Incident SPA fields including enumerations; upserts `bitrix_field_map`; caches enum option IDs in `bitrix_enum_options`; caches SPA types in `bitrix_types`.
+- Import Dynamics JSON into SQLite:
+  - Example (Linux/WSL): `python app.py --json-dir /mnt/c/Users/.../output --db ./sync.db`
+  - Example (Windows): `python app.py --json-dir C:\\Users\\...\\output --db .\\sync.db`
+  - Behavior: upserts by ID, compares `crm_modifiedon` and payload to decide updates; extracts `*id` lookups into `entity_references`; handles notes via `notes_*` JSON files.
 - Inspect mappings:
   - `sqlite3 sync.db "SELECT * FROM bitrix_field_map WHERE our_entity='incident'"`
 - Inspect enum options:
@@ -114,3 +157,4 @@
 - Verify Incident setup (DB-only or with Bitrix):
   - DB only: `python scripts/verify_incident_setup.py --db ./sync.db`
   - DB + remote: `BITRIX_WEBHOOK_URL=... python scripts/verify_incident_setup.py --verify-bitrix`
+  - What it does: prints UF codes mapped for Incident, prints enum mappings from DB, and optionally confirms presence/type/options via `userfieldconfig.list` in Bitrix.
