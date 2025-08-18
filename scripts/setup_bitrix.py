@@ -237,46 +237,42 @@ def ensure_incident_fields(bx: BitrixClient, type_map: dict[str, int]) -> tuple[
         ],
     }
 
-    # Discover existing SPA userfields via crm.item.userfield.list (easier to get enum items later)
-    spa_fields = bx.call("crm.item.userfield.list", {"entityTypeId": incident_type_id}) or []
-    by_name = {f.get("fieldName") or f.get("name"): f for f in spa_fields}
-
+    # Add enum fields via userfieldconfig.add and collect enum IDs via userfieldconfig.list
     enum_items: dict[str, list[tuple[int, str, int]]] = {}
     for code, items in enums.items():
         uf_code = f"UF_CRM_{incident_type_id}_{code.upper()}"
         field_codes[code] = uf_code
-        f = by_name.get(uf_code)
-        if not f:
-            # Create enum field with items
-            add_payload = {
-                "entityTypeId": incident_type_id,
-                "userField": {
+        # If missing, create with enum definitions
+        if uf_code not in have:
+            params = {
+                "moduleId": "crm",
+                "field": {
+                    "entityId": entity_id,
                     "fieldName": uf_code,
                     "userTypeId": "enumeration",
-                    "sort": 100,
-                    "isMultiple": False,
+                    "multiple": "N",
                     "editFormLabel": {"en": code},
+                    "enum": [
+                        {"value": label, "def": "N", "sort": (i + 1) * 100}
+                        for i, (val, label) in enumerate(items)
+                    ],
                 },
-                "items": [
-                    {"value": label, "sort": (i + 1) * 100}
-                    for i, (val, label) in enumerate(items)
-                ],
             }
             try:
-                bx.call("crm.item.userfield.add", add_payload)
+                bx.call("userfieldconfig.add", params)
             except Exception as e:
-                print(f"Failed to add Incident enum field {uf_code}: {e}. Payload: {add_payload}")
-        # Fetch items with IDs
-        # crm.item.userfield.list may not include enumeration items; use get by ID if present
-        # Reload fields to find ID
-        spa_fields = bx.call("crm.item.userfield.list", {"entityTypeId": incident_type_id}) or []
-        by_name = {f.get("fieldName") or f.get("name"): f for f in spa_fields}
-        f = by_name.get(uf_code)
+                print(f"Failed to add Incident enum field {uf_code}: {e}. Payload: {params}")
+        # Reload field list and capture enum option IDs
+        raw2 = bx.call("userfieldconfig.list", {"moduleId": "crm", "entityId": entity_id}) or []
+        existing_fields2 = [f for f in flatten_fields(raw2) if f.get("entityId") == entity_id or not f.get("entityId")]
+        found = None
+        for f in existing_fields2:
+            if (f.get("fieldName") or f.get("name")) == uf_code:
+                found = f
+                break
         enum_id_map: list[tuple[int, str, int]] = []
-        if f and f.get("id"):
-            details = bx.call("crm.item.userfield.get", {"id": f.get("id")}) or {}
-            # items could be under 'items' or 'enumeration'
-            opts = details.get("items") or details.get("enumeration") or []
+        if found:
+            opts = found.get("enum") or []
             label_to_id = {str(o.get("value")): int(o.get("id")) for o in opts if o.get("id") is not None}
             for crm_val, label in items:
                 bid = label_to_id.get(label)
