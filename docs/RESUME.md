@@ -24,6 +24,8 @@
 - `dynamics_sync/db.py`: SQLite schema and lightweight migrations.
 - `dynamics_sync/bitrix.py`: minimal Bitrix REST client (rate-limited), batch helpers.
 - `app.py`: JSON importer CLI to load Dynamics exports into SQLite.
+ - `docs/PLAN.md`: living task list; update when planning/finishing tasks.
+ - `AGENTS.md`: quick-start guidance for AI/automation working on this repo.
 
 **Database Schema (SQLite)**
 - `entities`:
@@ -111,19 +113,7 @@
 - Cached enum option IDs in `bitrix_enum_options` for all Incident enumerations.
 
 **Next Steps**
-- Incident sync (create/update):
-  - Use `bitrix_field_map` to construct payloads with exact UF codes.
-  - Convert Dynamics enum values using `bitrix_enum_options` to Bitrix option IDs.
-  - Map core attributes: title, description, ticketnumber, created/modified timestamps (to OLD_* fields), and state.
-  - Handle client binding (Company/Contact) using existing entities and Bitrix IDs; create missing companies/contacts if needed.
-- Relationships and lookups:
-  - Finalize how to represent Dynamics links (e.g., `customerid`, `accountid`, `contactid`, `responsiblecontactid`) in Bitrix (use native client binding where possible; otherwise additional fields or references).
-- Idempotency and delta sync:
-  - Respect `bitrix_id` and `bitrix_last_sync`; update only changed items based on timestamps.
-- Field coverage:
-  - Review remaining Incident attributes (e.g., ownerid) and add fields or mapping strategy as needed.
-- Verification tools:
-  - Add a small `scripts/verify_incident_setup.py` to print SPA type, UF codes, and enum options; optionally sample-create one Incident for validation.
+- The live plan and progress are tracked in `docs/PLAN.md`.
 
 **Gotchas / Tips**
 - Bitrix rate limits: the client applies a ~0.6s gap; batch when possible.
@@ -158,3 +148,9 @@
   - DB only: `python scripts/verify_incident_setup.py --db ./sync.db`
   - DB + remote: `BITRIX_WEBHOOK_URL=... python scripts/verify_incident_setup.py --verify-bitrix`
   - What it does: prints UF codes mapped for Incident, prints enum mappings from DB, and optionally confirms presence/type/options via `userfieldconfig.list` in Bitrix.
+
+**Workflow Requirement**
+- Maintain `docs/PLAN.md` as the single source of truth for tasks:
+  - Add new tasks when planning work; mark tasks completed when done.
+  - Keep a brief note for context and date of completion.
+- AI agents or contributors: consult `AGENTS.md` first, then follow `docs/RESUME.md` and update `docs/PLAN.md` as you work.

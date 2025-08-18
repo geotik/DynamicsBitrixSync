@@ -3,6 +3,8 @@
 - Start here: see docs/RESUME.md for full status, data model, scripts, and step-by-step usage.
 - Quick links:
   - Operations & current status: `docs/RESUME.md`
+  - Work plan & progress: `docs/PLAN.md`
+  - Agents guide: `AGENTS.md`
   - Setup Bitrix (fields/types) and mappings: `scripts/setup_bitrix.py`
   - Verify Incident setup in DB/Bitrix: `scripts/verify_incident_setup.py`
 
