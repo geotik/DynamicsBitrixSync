@@ -18,6 +18,17 @@ from dynamics_sync.bitrix import BitrixClient
 SPA_MAP = {
     # Focused setup: only Incident SPA for now
     "incident": ("INCIDENT", "Incident"),
+    # Additional SPAs to enable relationship fields
+    # Unit/Device (two possible logical names observed)
+    "new_urzdzenie": ("UNIT_DEVICE", "Unit/Device"),
+    "new_pojazdobiekt": ("UNIT_OBJECT", "Vehicle/Object"),
+    # Device Model
+    "new_model": ("MODEL", "Model"),
+    # SIM/Subscription related SPAs
+    "new_umowasimabonament": ("SIM_CONTRACT", "SIM/Subscription"),
+    "new_umowamonitoring": ("MONITORING_CONTRACT", "Monitoring Contract"),
+    # Service order SPA
+    "new_zlecenieserwisowe": ("SERVICE_ORDER", "Service Order"),
 }
 
 
@@ -98,6 +109,25 @@ def ensure_spa_types_and_fields(bx: BitrixClient) -> dict:
         type_id = t.get("id") or t.get("typeId")
         type_map[logical] = int(type_id)
 
+    # Ensure SPA flags allow using this type in userfields/links
+    for logical, type_id in type_map.items():
+        try:
+            bx.call(
+                "crm.type.update",
+                {
+                    "id": int(type_id),
+                    "fields": {
+                        # Allow referencing this type from user fields and linking features
+                        "isUseInUserfieldEnabled": "Y",
+                        # Keep categories/stages enabled as they are commonly needed for SPA
+                        "isCategoriesEnabled": "Y",
+                        "isStagesEnabled": "Y",
+                    },
+                },
+            )
+        except Exception as e:
+            print(f"Failed to update SPA flags for {logical} (id={type_id}): {e}")
+
     # Create missing standard fields via userfieldconfig API
     for logical, type_id in type_map.items():
         entity_id = f"CRM_{type_id}"
@@ -143,6 +173,86 @@ def ensure_spa_types_and_fields(bx: BitrixClient) -> dict:
                     print(f"Failed to add SPA({logical}) field {code}: {e}")
 
     return type_map
+
+
+def ensure_spa_types_only(bx: BitrixClient) -> dict[str, int]:
+    """Ensure SPA types exist and enable flags, but do not touch user fields.
+
+    Returns mapping logical -> type_id.
+    """
+    types_payload = bx.call("crm.type.list", {})
+    existing_types = types_payload.get("types", types_payload)
+    by_code = {t.get("code"): t for t in existing_types}
+    for logical, (code, title) in SPA_MAP.items():
+        if code not in by_code:
+            print(f"[setup] Creating SPA type {code} ({title})")
+            bx.call("crm.type.add", {"fields": {"code": code, "title": title}})
+    # reload
+    types_payload = bx.call("crm.type.list", {})
+    existing_types = types_payload.get("types", types_payload)
+    by_code = {t.get("code"): t for t in existing_types}
+
+    type_map: dict[str, int] = {}
+    for logical, (code, _title) in SPA_MAP.items():
+        t = by_code.get(code, {})
+        type_id = t.get("id") or t.get("typeId")
+        if type_id is None:
+            continue
+        type_map[logical] = int(type_id)
+
+    # enable minimal flags
+    for logical, type_id in type_map.items():
+        try:
+            print(f"[setup] Enabling SPA flags for {logical} (id={type_id})")
+            bx.call(
+                "crm.type.update",
+                {
+                    "id": int(type_id),
+                    "fields": {
+                        "isUseInUserfieldEnabled": "Y",
+                        "isCategoriesEnabled": "Y",
+                        "isStagesEnabled": "Y",
+                    },
+                },
+            )
+        except Exception as e:
+            print(f"[warn] Failed to update SPA flags for {logical} (id={type_id}): {e}")
+    return type_map
+
+
+def ensure_all_spa_flags(bx: BitrixClient) -> None:
+    """Enable key flags on all SPA types in the portal.
+
+    Sets the following to 'Y' for every type returned by crm.type.list:
+    - isUseInUserfieldEnabled
+    - isCategoriesEnabled
+    - isStagesEnabled
+    """
+    try:
+        payload = bx.call("crm.type.list", {})
+        types = payload.get("types", payload) or []
+    except Exception as e:
+        print(f"Failed to list SPA types for flag update: {e}")
+        return
+    for t in types:
+        tid = t.get("id") or t.get("typeId")
+        code = t.get("code") or t.get("title") or str(tid)
+        if not tid:
+            continue
+        try:
+            bx.call(
+                "crm.type.update",
+                {
+                    "id": int(tid),
+                    "fields": {
+                        "isUseInUserfieldEnabled": "Y",
+                        "isCategoriesEnabled": "Y",
+                        "isStagesEnabled": "Y",
+                    },
+                },
+            )
+        except Exception as e:
+            print(f"Failed to set flags on SPA {code} (id={tid}): {e}")
 
 
 def ensure_incident_fields(bx: BitrixClient, type_map: dict[str, int]) -> tuple[dict[str, str], dict[str, list[tuple[int, str, int]]]]:
@@ -280,7 +390,286 @@ def ensure_incident_fields(bx: BitrixClient, type_map: dict[str, int]) -> tuple[
                     enum_id_map.append((crm_val, label, bid))
         enum_items[code] = enum_id_map
 
+    # Relationship fields (crm type): create pickers linked to Contact and other SPAs
+    # Tuple: (source_code, allowed_entity_types, multiple, display_label, uf_suffix_override)
+    rel_defs: list[tuple[str, list[str], str, str | None, str | None]] = []
+    # Contact (core), multiple selection requested for responsiblecontactid
+    rel_defs.append(("responsiblecontactid", ["CONTACT"], "Y", "responsiblecontact", None))
+    # Same SPA (Incident) single selection — name must be UF_CRM_<typeId>_RELATEDINCIDENT
+    rel_defs.append(("new_przypisanesprawyid", [f"DYNAMIC_{incident_type_id}"], "N", "relatedincident", "RELATEDINCIDENT"))
+
+    # Optional related SPAs (only add if we have their type IDs)
+    unit_type_id = type_map.get("new_pojazdobiekt") or type_map.get("new_urzdzenie")
+    if unit_type_id:
+        rel_defs.append(("new_dotyczyobiektuid", [f"DYNAMIC_{unit_type_id}"], "N", "relatedunitdevice", None))
+    sim_type_id = type_map.get("new_umowasimabonament") or type_map.get("new_umowamonitoring")
+    if sim_type_id:
+        rel_defs.append(("new_dotyczykartysimid", [f"DYNAMIC_{sim_type_id}"], "N", "relatedsim", None))
+    service_order_type_id = type_map.get("new_zlecenieserwisowe")
+    if service_order_type_id:
+        rel_defs.append(("new_dotyczyzleceniaid", [f"DYNAMIC_{service_order_type_id}"], "N", "relatedserviceorder", None))
+
+    def _build_crm_settings(entity_types: list[str]) -> dict:
+        """Build Bitrix settings for 'crm' user field to restrict allowed entities.
+
+        Known toggles for core entities are keys with 'Y'/'N' values, e.g., CONTACT/COMPANY/LEAD/DEAL/QUOTE/SMART_INVOICE.
+        For SPA entities, Bitrix expects DYNAMIC set to 'Y' and DYNAMIC_TYPES listing allowed dynamic entity codes like 'DYNAMIC_<typeId>'.
+        """
+        # Default all core CRM entities to 'N'
+        settings: dict[str, object] = {
+            "LEAD": "N",
+            "DEAL": "N",
+            "QUOTE": "N",
+            "COMPANY": "N",
+            "CONTACT": "N",
+            "SMART_INVOICE": "N",
+        }
+        dyn_types: list[str] = []
+        for et in entity_types:
+            if et.startswith("DYNAMIC_"):
+                dyn_types.append(et)
+            else:
+                # Enable requested core entity type
+                settings[et] = "Y"
+        if dyn_types:
+            settings["DYNAMIC"] = "Y"
+            settings["DYNAMIC_TYPES"] = dyn_types
+        return settings
+
+    for code, entity_types, multiple, display_label, uf_suffix in rel_defs:
+        suffix = uf_suffix or code.upper()
+        uf_code = f"UF_CRM_{incident_type_id}_{suffix}"
+        field_codes[code] = uf_code
+        settings = _build_crm_settings(entity_types)
+        if uf_code in have:
+            # Field exists; leave as-is to avoid updates (operator will remove if incorrect)
+            continue
+        params = {
+            "moduleId": "crm",
+            "field": {
+                "entityId": entity_id,
+                "fieldName": uf_code,
+                "userTypeId": "crm",
+                "multiple": multiple,
+                "editFormLabel": {"en": (display_label or code)},
+                "settings": settings,
+            },
+        }
+        try:
+            bx.call("userfieldconfig.add", params)
+        except Exception as e:
+            print(f"Failed to add Incident relation field {uf_code}: {e}. Payload: {params}")
+
     return field_codes, enum_items
+
+
+def ensure_incident_core_fields(bx: BitrixClient, type_map: dict[str, int]) -> tuple[dict[str, str], dict[str, list[tuple[int, str, int]]]]:
+    """Ensure Incident non-relation fields (ticketnumber, description) and enums exist.
+
+    Returns (field_codes, enum_items) similar to ensure_incident_fields but without relation fields.
+    """
+    incident_type_id = type_map.get("incident")
+    if not incident_type_id:
+        raise RuntimeError("Incident SPA type is missing; ensure SPA types first.")
+    entity_id = f"CRM_{incident_type_id}"
+    raw = bx.call("userfieldconfig.list", {"moduleId": "crm", "entityId": entity_id}) or []
+
+    def flatten_fields(payload):
+        out = []
+        if isinstance(payload, dict):
+            sub = payload.get("fields") or payload.get("items") or payload.get("result") or payload.get("userFields")
+            if sub is not None:
+                out.extend(flatten_fields(sub))
+        elif isinstance(payload, list):
+            for it in payload:
+                if isinstance(it, dict):
+                    out.append(it)
+        return out
+
+    existing_fields = [f for f in flatten_fields(raw) if f.get("entityId") == entity_id or not f.get("entityId")]
+    have = {f.get("fieldName") or f.get("name") for f in existing_fields if isinstance(f, dict)}
+    field_codes: dict[str, str] = {}
+
+    # Text fields
+    for code in ("ticketnumber", "description"):
+        uf_code = f"UF_CRM_{incident_type_id}_{code.upper()}"
+        field_codes[code] = uf_code
+        if uf_code in have:
+            continue
+        print(f"[setup] Adding Incident field {uf_code}")
+        bx.call(
+            "userfieldconfig.add",
+            {
+                "moduleId": "crm",
+                "field": {
+                    "entityId": entity_id,
+                    "fieldName": uf_code,
+                    "userTypeId": "string",
+                    "multiple": "N",
+                    "mandatory": "N",
+                    "sort": 100,
+                    "editFormLabel": {"en": code},
+                },
+            },
+        )
+
+    # Enums
+    enums: dict[str, list[tuple[int, str]]] = {
+        "statecode": [(0, "Active"), (1, "Inactive")],
+        "casetypecode": [
+            (1, "Question"),
+            (2, "Problem"),
+            (3, "Request"),
+            (200000, "Waranty"),
+            (200001, "Paid repair"),
+            (200002, "RMA"),
+            (200003, "Return from lease"),
+        ],
+        "incidentstagecode": [
+            (1, "Waiting for accounting"),
+            (100000003, "waiting for shipment (client)"),
+            (100000010, "waiting for shipment (provider)"),
+            (100000011, "Waiting fo Customer Office"),
+            (100000001, "device repair (client)"),
+            (100000013, "Preparing device (client)"),
+            (100000009, "remote repair (client)"),
+            (100000008, "Waiting for shipment send (provider)"),
+            (100000007, "Waiting for repair (provider)"),
+            (100000000, "sent back (closing)"),
+            (100000002, "RMA: return from provider"),
+            (100000004, "Repaired (don't need shipment)"),
+            (100000006, "to storage (closing)"),
+            (100000012, "Resolved (closing)"),
+            (100000005, "Needs decision"),
+        ],
+    }
+    enum_items: dict[str, list[tuple[int, str, int]]] = {}
+    for code, items in enums.items():
+        uf_code = f"UF_CRM_{incident_type_id}_{code.upper()}"
+        field_codes[code] = uf_code
+        if uf_code not in have:
+            print(f"[setup] Adding Incident enum field {uf_code}")
+            bx.call(
+                "userfieldconfig.add",
+                {
+                    "moduleId": "crm",
+                    "field": {
+                        "entityId": entity_id,
+                        "fieldName": uf_code,
+                        "userTypeId": "enumeration",
+                        "multiple": "N",
+                        "editFormLabel": {"en": code},
+                        "enum": [
+                            {"value": label, "def": "N", "sort": (i + 1) * 100}
+                            for i, (_val, label) in enumerate(items)
+                        ],
+                    },
+                },
+            )
+        # reload and capture option IDs
+        raw2 = bx.call("userfieldconfig.list", {"moduleId": "crm", "entityId": entity_id}) or []
+        existing_fields2 = [f for f in flatten_fields(raw2) if f.get("entityId") == entity_id or not f.get("entityId")]
+        found = None
+        for f in existing_fields2:
+            if (f.get("fieldName") or f.get("name")) == uf_code:
+                found = f
+                break
+        enum_id_map: list[tuple[int, str, int]] = []
+        if found:
+            opts = found.get("enum") or []
+            label_to_id = {str(o.get("value")): int(o.get("id")) for o in opts if o.get("id") is not None}
+            for crm_val, label in items:
+                bid = label_to_id.get(label)
+                if bid is not None:
+                    enum_id_map.append((crm_val, label, bid))
+        enum_items[code] = enum_id_map
+    return field_codes, enum_items
+
+
+def ensure_incident_relation_fields(bx: BitrixClient, type_map: dict[str, int]) -> dict[str, str]:
+    """Create Incident CRM relation fields only (no updates).
+
+    Returns mapping of source logical names -> UF codes.
+    """
+    incident_type_id = type_map.get("incident")
+    if not incident_type_id:
+        raise RuntimeError("Incident SPA type is missing; ensure SPA types first.")
+    entity_id = f"CRM_{incident_type_id}"
+    raw = bx.call("userfieldconfig.list", {"moduleId": "crm", "entityId": entity_id}) or []
+
+    def flatten_fields(payload):
+        out = []
+        if isinstance(payload, dict):
+            sub = payload.get("fields") or payload.get("items") or payload.get("result") or payload.get("userFields")
+            if sub is not None:
+                out.extend(flatten_fields(sub))
+        elif isinstance(payload, list):
+            for it in payload:
+                if isinstance(it, dict):
+                    out.append(it)
+        return out
+
+    existing_fields = [f for f in flatten_fields(raw) if f.get("entityId") == entity_id or not f.get("entityId")]
+    have = {f.get("fieldName") or f.get("name") for f in existing_fields if isinstance(f, dict)}
+
+    def _build_crm_settings(entity_types: list[str]) -> dict:
+        settings: dict[str, object] = {
+            "LEAD": "N",
+            "DEAL": "N",
+            "QUOTE": "N",
+            "COMPANY": "N",
+            "CONTACT": "N",
+            "SMART_INVOICE": "N",
+        }
+        dyn_types: list[str] = []
+        for et in entity_types:
+            if et.startswith("DYNAMIC_"):
+                dyn_types.append(et)
+            else:
+                settings[et] = "Y"
+        if dyn_types:
+            settings["DYNAMIC"] = "Y"
+            settings["DYNAMIC_TYPES"] = dyn_types
+        return settings
+
+    field_codes: dict[str, str] = {}
+    rel_defs: list[tuple[str, list[str], str, str | None, str | None]] = []
+    rel_defs.append(("responsiblecontactid", ["CONTACT"], "Y", "responsiblecontact", None))
+    rel_defs.append(("new_przypisanesprawyid", [f"DYNAMIC_{incident_type_id}"], "N", "relatedincident", "RELATEDINCIDENT"))
+    unit_type_id = type_map.get("new_pojazdobiekt") or type_map.get("new_urzdzenie")
+    if unit_type_id:
+        rel_defs.append(("new_dotyczyobiektuid", [f"DYNAMIC_{unit_type_id}"], "N", "relatedunitdevice", None))
+    sim_type_id = type_map.get("new_umowasimabonament") or type_map.get("new_umowamonitoring")
+    if sim_type_id:
+        rel_defs.append(("new_dotyczykartysimid", [f"DYNAMIC_{sim_type_id}"], "N", "relatedsim", None))
+    service_order_type_id = type_map.get("new_zlecenieserwisowe")
+    if service_order_type_id:
+        rel_defs.append(("new_dotyczyzleceniaid", [f"DYNAMIC_{service_order_type_id}"], "N", "relatedserviceorder", None))
+
+    for code, entity_types, multiple, display_label, uf_suffix in rel_defs:
+        suffix = uf_suffix or code.upper()
+        uf_code = f"UF_CRM_{incident_type_id}_{suffix}"
+        field_codes[code] = uf_code
+        if uf_code in have:
+            print(f"[skip] Relation field exists: {uf_code}")
+            continue
+        settings = _build_crm_settings(entity_types)
+        print(f"[setup] Adding relation field {uf_code} (label={display_label})")
+        bx.call(
+            "userfieldconfig.add",
+            {
+                "moduleId": "crm",
+                "field": {
+                    "entityId": entity_id,
+                    "fieldName": uf_code,
+                    "userTypeId": "crm",
+                    "multiple": multiple,
+                    "editFormLabel": {"en": (display_label or code)},
+                    "settings": settings,
+                },
+            },
+        )
+    return field_codes
 
 
 def update_db_mappings(conn: sqlite3.Connection, company_fields: dict, contact_fields: dict, spa_type_map: dict[str, int], incident_fields: dict[str, str] | None = None) -> None:
@@ -332,7 +721,49 @@ def update_db_mappings(conn: sqlite3.Connection, company_fields: dict, contact_f
             if enum_name in incident_fields:
                 upsert_field("incident", enum_name, "dynamic", inc_type_id, incident_fields[enum_name], "enumeration")
 
+        # core client bindings (no UF code; use built-in fields)
+        upsert_field("incident", "accountid", "dynamic", inc_type_id, "companyId", "core_company")
+        upsert_field("incident", "contactid", "dynamic", inc_type_id, "contactId", "core_contact")
+
+        # relationship crm fields
+        for rel in (
+            "responsiblecontactid",
+            "new_przypisanesprawyid",
+            "new_dotyczyobiektuid",
+            "new_dotyczykartysimid",
+            "new_dotyczyzleceniaid",
+        ):
+            if rel in incident_fields:
+                upsert_field("incident", rel, "dynamic", inc_type_id, incident_fields[rel], "crm")
+
     conn.commit()
+
+
+def upsert_field_mapping(
+    conn: sqlite3.Connection,
+    *,
+    our_entity: str,
+    source_field: str,
+    bitrix_entity: str,
+    bitrix_type_id: int | None,
+    bitrix_field: str,
+    bitrix_field_type: str,
+) -> None:
+    """Generic upsert for a single field mapping into bitrix_field_map."""
+    now = now_iso()
+    conn.execute(
+        """
+        INSERT INTO bitrix_field_map (our_entity, source_field, bitrix_entity, bitrix_type_id, bitrix_field, bitrix_field_type, created_utc, updated_utc)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(our_entity, source_field) DO UPDATE SET
+          bitrix_entity=excluded.bitrix_entity,
+          bitrix_type_id=excluded.bitrix_type_id,
+          bitrix_field=excluded.bitrix_field,
+          bitrix_field_type=excluded.bitrix_field_type,
+          updated_utc=excluded.updated_utc
+        """,
+        (our_entity, source_field, bitrix_entity, bitrix_type_id, bitrix_field, bitrix_field_type, now, now),
+    )
 
 
 def persist_enum_options(conn: sqlite3.Connection, our_entity: str, bitrix_type_id: int, bitrix_field_code: str, source_field: str, items: list[tuple[int, str, int]]) -> None:
@@ -392,6 +823,8 @@ def main() -> int:
 
     company_contact = ensure_company_contact_fields(bx)
     spa_types = ensure_spa_types_and_fields(bx)
+    # Additionally, ensure flags are enabled for all SPA types in the portal
+    ensure_all_spa_flags(bx)
     incident_fields, incident_enum_items = ensure_incident_fields(bx, spa_types)
 
     update_db_mappings(

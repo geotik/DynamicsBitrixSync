@@ -124,6 +124,26 @@ def verify_in_bitrix(type_id: int, webhook: str) -> None:
             for o in f["enum"]:
                 print(f"    id={o.get('id')} value={o.get('value')}")
 
+    # Relationship fields
+    print("\n== Relation fields (crm) ==")
+    for name, f in by_name.items():
+        utype = f.get("userTypeId") or f.get("USER_TYPE_ID")
+        if utype != "crm":
+            continue
+        label = None
+        lab = f.get("editFormLabel") or f.get("EDIT_FORM_LABEL")
+        if isinstance(lab, dict):
+            label = lab.get("en") or lab.get("pl") or lab.get("ru")
+        multiple = f.get("multiple") or f.get("isMultiple")
+        settings = f.get("settings") or {}
+        enabled = []
+        for k in ["CONTACT", "COMPANY", "LEAD", "DEAL", "QUOTE", "SMART_INVOICE", "DYNAMIC"]:
+            v = settings.get(k)
+            if v == "Y":
+                enabled.append(k)
+        dyn_types = settings.get("DYNAMIC_TYPES") or []
+        print(f"- {name}: label={label}, multiple={multiple}, enabled={enabled}, dynamic_types={dyn_types}")
+
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Verify Incident SPA field mappings and enums")
@@ -149,4 +169,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

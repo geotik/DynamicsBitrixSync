@@ -12,8 +12,10 @@
   - Build payloads using exact UF codes from `bitrix_field_map`.
   - Convert Dynamics enum values via `bitrix_enum_options` to Bitrix option IDs.
   - Map core attributes: title, description, ticketnumber, created/modified (to OLD_*), and state.
-- Map relationships/lookups:
-  - Company/Contact client binding; owner/responsible users; other lookups (`customerid`, `accountid`, `contactid`, `responsiblecontactid`).
+ - Map relationships/lookups:
+  - Company/Contact client binding via Bitrix core fields (`companyId`, `contactId`).
+  - SPA↔SPA links using `crm.item.link.add`/`list` (no integer UF fields).
+  - Owner/responsible user mapping (Bitrix `assignedById` or dedicated mapping).
 - Delta sync strategy using `entities.local_modifiedon` and `bitrix_last_sync`.
 - Field coverage for Incident:
   - Review remaining attributes (e.g., `ownerid`) and add fields or mapping strategy as needed.
@@ -29,6 +31,8 @@
 - Persist enum option IDs in `bitrix_enum_options`.
 - Add verification helper `scripts/verify_incident_setup.py`.
 - Restructure docs: `README.md` links to `docs/RESUME.md`.
+ - Enable SPA type flags (`isUseInUserfieldEnabled`, categories/stages) and map core bindings (`companyId`, `contactId`).
+ - Fix Incident relationship fields: set correct CRM entity settings (CONTACT and DYNAMIC_<typeId>), not default LEAD.
 
 **Backlog / Ideas**
 - Support additional SPA entities beyond Incident (e.g., devices, SIMs, service orders).
