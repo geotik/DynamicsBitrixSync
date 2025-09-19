@@ -4,9 +4,15 @@ import argparse
 import os
 from pathlib import Path
 from typing import Dict, Tuple
+import sys
+
+# Ensure project root on sys.path when running this script directly
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from dynamics_sync.db import get_connection, init_schema
-from dynamics_sync.bitrix import BitrixClient
+from dynamics_sync.bitrix import BitrixClient, BitrixError
 from scripts.setup_bitrix import ensure_spa_types_only, cache_spa_types, upsert_field_mapping
 
 
@@ -33,8 +39,8 @@ def ensure_model_fields(bx: BitrixClient, type_map: Dict[str, int]) -> Dict[str,
         raise RuntimeError("Model SPA (new_model) is missing; ensure SPA types first.")
     entity_id = f"CRM_{model_tid}"
     raw = bx.call("userfieldconfig.list", {"moduleId": "crm", "entityId": entity_id}) or []
-    existing_fields = [f for f in flatten_fields(raw) if f.get("entityId") == entity_id or not f.get("entityId")]
-    have = {f.get("fieldName") or f.get("name") for f in existing_fields if isinstance(f, dict)}
+    existing_fields = [f for f in flatten_fields(raw)]
+    have = {(f.get("fieldName") or f.get("name")) for f in existing_fields if isinstance(f, dict) and (f.get("fieldName") or f.get("name"))}
 
     fields: Dict[str, Tuple[str, str]] = {}
 
@@ -44,19 +50,25 @@ def ensure_model_fields(bx: BitrixClient, type_map: Dict[str, int]) -> Dict[str,
         if uf in have:
             return
         print(f"[setup] Adding Model field {uf} ({label})")
-        bx.call(
-            "userfieldconfig.add",
-            {
-                "moduleId": "crm",
-                "field": {
-                    "entityId": entity_id,
-                    "fieldName": uf,
-                    "userTypeId": "string",
-                    "multiple": "N",
-                    "editFormLabel": {"en": label},
+        try:
+            bx.call(
+                "userfieldconfig.add",
+                {
+                    "moduleId": "crm",
+                    "field": {
+                        "entityId": entity_id,
+                        "fieldName": uf,
+                        "userTypeId": "string",
+                        "multiple": "N",
+                        "editFormLabel": {"en": label},
+                    },
                 },
-            },
-        )
+            )
+        except BitrixError as e:
+            if "already exists" in str(e).lower():
+                print(f"[info] Field already exists: {uf}")
+            else:
+                raise
 
     # Fields per spec
     add_text("NAME", "name", "new_name")
@@ -111,10 +123,11 @@ def main(argv=None) -> int:
             bitrix_field=uf_code,
             bitrix_field_type=ftype,
         )
+    # Ensure persistence
+    conn.commit()
     print("[done] DB updated.")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

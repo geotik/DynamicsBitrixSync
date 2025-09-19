@@ -22,6 +22,8 @@ SPA_MAP = {
     # Unit/Device (two possible logical names observed)
     "new_urzdzenie": ("UNIT_DEVICE", "Unit/Device"),
     "new_pojazdobiekt": ("UNIT_OBJECT", "Vehicle/Object"),
+    # Manufacturer SPA (for vehicle manufacturer linkage)
+    "new_producentnew": ("MANUFACTURER", "Manufacturer"),
     # Device Model
     "new_model": ("MODEL", "Model"),
     # SIM/Subscription related SPAs
@@ -29,6 +31,10 @@ SPA_MAP = {
     "new_umowamonitoring": ("MONITORING_CONTRACT", "Monitoring Contract"),
     # Service order SPA
     "new_zlecenieserwisowe": ("SERVICE_ORDER", "Service Order"),
+    # Serviceman SPA (existing in portal as new_instalator)
+    "new_instalator": ("SERVICEMAN", "Serviceman"),
+    # Application (GPS Guardian) SPA
+    "new_dostpdogpsguardian": ("APPLICATION", "Application"),
 }
 
 
@@ -277,8 +283,10 @@ def ensure_incident_fields(bx: BitrixClient, type_map: dict[str, int]) -> tuple[
                 if isinstance(it, dict):
                     out.append(it)
         return out
-    existing_fields = [f for f in flatten_fields(raw) if f.get("entityId") == entity_id or not f.get("entityId")]
-    have = {f.get("fieldName") or f.get("name") for f in existing_fields if isinstance(f, dict)}
+    existing_fields = [f for f in flatten_fields(raw)]
+    def _fname(d: dict) -> str | None:
+        return d.get("fieldName") or d.get("name") or d.get("FIELD_NAME") or d.get("NAME")
+    have = {_fname(f) for f in existing_fields if isinstance(f, dict) and _fname(f)}
     field_codes: dict[str, str] = {}
 
     # Define Incident-specific non-technical fields to add now.
@@ -348,7 +356,161 @@ def ensure_incident_fields(bx: BitrixClient, type_map: dict[str, int]) -> tuple[
     }
 
     # Add enum fields via userfieldconfig.add and collect enum IDs via userfieldconfig.list
+    def _get_opts(fd: dict) -> list[dict]:
+        for key in ("enum", "ENUM", "enums", "ENUMS", "items", "LIST"):
+            v = fd.get(key)
+            if isinstance(v, list):
+                return [o for o in v if isinstance(o, dict)]
+        return []
+    def _get_field_id(fd: dict) -> int | None:
+        try:
+            fid = fd.get("id") or fd.get("ID") or fd.get("fieldId") or fd.get("FIELD_ID")
+            return int(fid) if fid is not None else None
+        except Exception:
+            return None
+    def _norm_label(s: str | None) -> str:
+        if s is None:
+            return ""
+        return "".join(ch for ch in s.strip().lower() if ch not in "\t\n\r").replace("  ", " ")
+
+    def list_all_userfields(entity_id_param: str | None) -> list[dict]:
+        all_items: list[dict] = []
+        start = 0
+        max_iters = 200
+        while max_iters > 0:
+            max_iters -= 1
+            params: dict[str, object] = {"moduleId": "crm"}
+            if entity_id_param:
+                params["entityId"] = entity_id_param
+            if start:
+                params["start"] = start
+            res = bx.call("userfieldconfig.list", params) or {}
+            items: list[dict] = []
+            next_token = None
+            if isinstance(res, dict):
+                maybe = res.get("userFields") or res.get("fields") or res.get("items") or res.get("result")
+                if isinstance(maybe, list):
+                    items = [x for x in maybe if isinstance(x, dict)]
+                elif isinstance(maybe, dict):
+                    sub = maybe.get("userFields") or maybe.get("fields") or maybe.get("items")
+                    if isinstance(sub, list):
+                        items = [x for x in sub if isinstance(x, dict)]
+                next_token = res.get("next")
+                if not next_token and isinstance(res.get("result"), dict):
+                    next_token = res.get("result", {}).get("next")
+            elif isinstance(res, list):
+                items = [x for x in res if isinstance(x, dict)]
+                next_token = None
+            else:
+                items = []
+                next_token = None
+            if not items:
+                break
+            all_items.extend(items)
+            if next_token is not None:
+                try:
+                    start = int(next_token)
+                    continue
+                except Exception:
+                    pass
+            start = start + len(items)
+            if len(all_items) >= 10000:
+                break
+        return all_items
+
+    # Pagination-aware listing for user fields
+    def list_all_userfields(entity_id_param: str | None) -> list[dict]:
+        all_items: list[dict] = []
+        start = 0
+        max_iters = 200
+        while max_iters > 0:
+            max_iters -= 1
+            params: dict[str, object] = {"moduleId": "crm"}
+            if entity_id_param:
+                params["entityId"] = entity_id_param
+            if start:
+                params["start"] = start
+            res = bx.call("userfieldconfig.list", params) or {}
+            items: list[dict] = []
+            next_token = None
+            if isinstance(res, dict):
+                maybe = res.get("userFields") or res.get("fields") or res.get("items") or res.get("result")
+                if isinstance(maybe, list):
+                    items = [x for x in maybe if isinstance(x, dict)]
+                elif isinstance(maybe, dict):
+                    sub = maybe.get("userFields") or maybe.get("fields") or maybe.get("items")
+                    if isinstance(sub, list):
+                        items = [x for x in sub if isinstance(x, dict)]
+                next_token = res.get("next")
+                if not next_token and isinstance(res.get("result"), dict):
+                    next_token = res.get("result", {}).get("next")
+            elif isinstance(res, list):
+                items = [x for x in res if isinstance(x, dict)]
+                next_token = None
+            else:
+                items = []
+                next_token = None
+            if not items:
+                break
+            all_items.extend(items)
+            if next_token is not None:
+                try:
+                    start = int(next_token)
+                    continue
+                except Exception:
+                    pass
+            start = start + len(items)
+            if len(all_items) >= 10000:
+                break
+        return all_items
+
     enum_items: dict[str, list[tuple[int, str, int]]] = {}
+    # Pagination-aware listing for user fields
+    def list_all_userfields(entity_id_param: str | None) -> list[dict]:
+        all_items: list[dict] = []
+        start = 0
+        max_iters = 200
+        while max_iters > 0:
+            max_iters -= 1
+            params: dict[str, object] = {"moduleId": "crm"}
+            if entity_id_param:
+                params["entityId"] = entity_id_param
+            if start:
+                params["start"] = start
+            res = bx.call("userfieldconfig.list", params) or {}
+            items: list[dict] = []
+            next_token = None
+            if isinstance(res, dict):
+                maybe = res.get("userFields") or res.get("fields") or res.get("items") or res.get("result")
+                if isinstance(maybe, list):
+                    items = [x for x in maybe if isinstance(x, dict)]
+                elif isinstance(maybe, dict):
+                    sub = maybe.get("userFields") or maybe.get("fields") or maybe.get("items")
+                    if isinstance(sub, list):
+                        items = [x for x in sub if isinstance(x, dict)]
+                next_token = res.get("next")
+                if not next_token and isinstance(res.get("result"), dict):
+                    next_token = res.get("result", {}).get("next")
+            elif isinstance(res, list):
+                items = [x for x in res if isinstance(x, dict)]
+                next_token = None
+            else:
+                items = []
+                next_token = None
+            if not items:
+                break
+            all_items.extend(items)
+            if next_token is not None:
+                try:
+                    start = int(next_token)
+                    continue
+                except Exception:
+                    pass
+            start = start + len(items)
+            if len(all_items) >= 10000:
+                break
+        return all_items
+
     for code, items in enums.items():
         uf_code = f"UF_CRM_{incident_type_id}_{code.upper()}"
         field_codes[code] = uf_code
@@ -374,18 +536,35 @@ def ensure_incident_fields(bx: BitrixClient, type_map: dict[str, int]) -> tuple[
                 print(f"Failed to add Incident enum field {uf_code}: {e}. Payload: {params}")
         # Reload field list and capture enum option IDs
         raw2 = bx.call("userfieldconfig.list", {"moduleId": "crm", "entityId": entity_id}) or []
-        existing_fields2 = [f for f in flatten_fields(raw2) if f.get("entityId") == entity_id or not f.get("entityId")]
+        existing_fields2 = [f for f in flatten_fields(raw2)]
         found = None
         for f in existing_fields2:
-            if (f.get("fieldName") or f.get("name")) == uf_code:
+            if _fname(f) == uf_code:
                 found = f
                 break
         enum_id_map: list[tuple[int, str, int]] = []
         if found:
-            opts = found.get("enum") or []
-            label_to_id = {str(o.get("value")): int(o.get("id")) for o in opts if o.get("id") is not None}
+            opts = _get_opts(found)
+            if not opts:
+                fid = _get_field_id(found)
+                if fid is not None:
+                    try:
+                        got = bx.call("userfieldconfig.get", {"id": int(fid), "moduleId": "crm"}) or {}
+                        field = got.get("field") or (got.get("result") or {}).get("field")
+                        if isinstance(field, dict):
+                            opts = _get_opts(field)
+                    except Exception:
+                        pass
+            label_to_id = {}
+            for o in opts:
+                if o.get("id") is None:
+                    continue
+                val = str(o.get("value") or o.get("VALUE") or "")
+                oid = int(o.get("id") or o.get("ID"))
+                label_to_id[val] = oid
+                label_to_id[_norm_label(val)] = oid
             for crm_val, label in items:
-                bid = label_to_id.get(label)
+                bid = label_to_id.get(label) or label_to_id.get(_norm_label(label)) or label_to_id.get(str(crm_val)) or label_to_id.get(_norm_label(str(crm_val)))
                 if bid is not None:
                     enum_id_map.append((crm_val, label, bid))
         enum_items[code] = enum_id_map
@@ -486,8 +665,10 @@ def ensure_incident_core_fields(bx: BitrixClient, type_map: dict[str, int]) -> t
                     out.append(it)
         return out
 
-    existing_fields = [f for f in flatten_fields(raw) if f.get("entityId") == entity_id or not f.get("entityId")]
-    have = {f.get("fieldName") or f.get("name") for f in existing_fields if isinstance(f, dict)}
+    existing_fields = [f for f in flatten_fields(raw)]
+    def _fname(d: dict) -> str | None:
+        return d.get("fieldName") or d.get("name") or d.get("FIELD_NAME") or d.get("NAME")
+    have = {_fname(f) for f in existing_fields if isinstance(f, dict) and _fname(f)}
     field_codes: dict[str, str] = {}
 
     # Text fields
@@ -544,6 +725,23 @@ def ensure_incident_core_fields(bx: BitrixClient, type_map: dict[str, int]) -> t
         ],
     }
     enum_items: dict[str, list[tuple[int, str, int]]] = {}
+    def _get_opts(fd: dict) -> list[dict]:
+        for key in ("enum", "ENUM", "enums", "ENUMS", "items", "LIST"):
+            v = fd.get(key)
+            if isinstance(v, list):
+                return [o for o in v if isinstance(o, dict)]
+        return []
+    def _get_field_id(fd: dict) -> int | None:
+        try:
+            fid = fd.get("id") or fd.get("ID") or fd.get("fieldId") or fd.get("FIELD_ID")
+            return int(fid) if fid is not None else None
+        except Exception:
+            return None
+    def _norm_label(s: str | None) -> str:
+        if s is None:
+            return ""
+        return "".join(ch for ch in s.strip().lower() if ch not in "\t\n\r").replace("  ", " ")
+
     for code, items in enums.items():
         uf_code = f"UF_CRM_{incident_type_id}_{code.upper()}"
         field_codes[code] = uf_code
@@ -566,22 +764,60 @@ def ensure_incident_core_fields(bx: BitrixClient, type_map: dict[str, int]) -> t
                     },
                 },
             )
-        # reload and capture option IDs
-        raw2 = bx.call("userfieldconfig.list", {"moduleId": "crm", "entityId": entity_id}) or []
-        existing_fields2 = [f for f in flatten_fields(raw2) if f.get("entityId") == entity_id or not f.get("entityId")]
+        # reload and capture option IDs with pagination and global fallback
+        fields_full = list_all_userfields(entity_id)
         found = None
-        for f in existing_fields2:
-            if (f.get("fieldName") or f.get("name")) == uf_code:
+        for f in fields_full:
+            if _fname(f) == uf_code:
                 found = f
                 break
+        if found is None:
+            all_fields = list_all_userfields(None)
+            for f in all_fields:
+                if _fname(f) == uf_code:
+                    found = f
+                    break
         enum_id_map: list[tuple[int, str, int]] = []
         if found:
-            opts = found.get("enum") or []
-            label_to_id = {str(o.get("value")): int(o.get("id")) for o in opts if o.get("id") is not None}
+            opts = _get_opts(found)
+            if not opts:
+                # fetch via get when list has no enum options
+                fid = _get_field_id(found)
+                if fid is not None:
+                    try:
+                        got = bx.call("userfieldconfig.get", {"id": int(fid), "moduleId": "crm"}) or {}
+                        field = got.get("field") or (got.get("result") or {}).get("field")
+                        if isinstance(field, dict):
+                            opts = _get_opts(field)
+                    except Exception:
+                        pass
+            label_to_id = {}
+            for o in opts:
+                if o.get("id") is None:
+                    continue
+                val = str(o.get("value") or o.get("VALUE") or "")
+                oid = int(o.get("id") or o.get("ID"))
+                label_to_id[val] = oid
+                label_to_id[_norm_label(val)] = oid
             for crm_val, label in items:
-                bid = label_to_id.get(label)
+                bid = label_to_id.get(label) or label_to_id.get(_norm_label(label)) or label_to_id.get(str(crm_val)) or label_to_id.get(_norm_label(str(crm_val)))
                 if bid is not None:
                     enum_id_map.append((crm_val, label, bid))
+            # Fallback by order if incomplete
+            if len(enum_id_map) < len(items) and opts:
+                try:
+                    opts_sorted = sorted(
+                        [o for o in opts if o.get("id") is not None],
+                        key=lambda o: int(o.get("sort") or o.get("SORT") or 0),
+                    )
+                except Exception:
+                    opts_sorted = [o for o in opts if o.get("id") is not None]
+                enum_id_map = []
+                n = min(len(items), len(opts_sorted))
+                for i in range(n):
+                    crm_val, lab = items[i]
+                    oid = int(opts_sorted[i].get("id") or opts_sorted[i].get("ID"))
+                    enum_id_map.append((crm_val, lab, oid))
         enum_items[code] = enum_id_map
     return field_codes, enum_items
 

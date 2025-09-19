@@ -3,6 +3,12 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import sys
+
+# Ensure project root on sys.path when running this script directly
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from dynamics_sync.db import get_connection, init_schema
 from dynamics_sync.bitrix import BitrixClient
@@ -60,4 +66,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

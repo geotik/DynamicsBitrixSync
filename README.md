@@ -13,7 +13,12 @@
     - Incident relation fields only: `python scripts/setup_incident_relations.py`
     - Device fields + relations: `python scripts/setup_device_fields.py`
     - Vehicle→Device relation: `python scripts/setup_vehicle_relations.py`
+    - Vehicle fields: `python scripts/setup_vehicle_fields.py`
     - Model fields: `python scripts/setup_model_fields.py`
+    - Serviceman fields: `python scripts/setup_serviceman_fields.py`
+    - SIM Contract fields: `python scripts/setup_sim_contract_fields.py`
+    - Service Order fields: `python scripts/setup_service_order_fields.py`
+    - Application fields: `python scripts/setup_application_fields.py`
     - Orchestrated run with timing: `python scripts/setup_all.py --parts spa,incident_core,incident_relations`
   - Verify Incident setup in DB/Bitrix: `scripts/verify_incident_setup.py`
 
