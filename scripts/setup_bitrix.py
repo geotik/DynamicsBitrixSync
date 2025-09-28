@@ -37,6 +37,51 @@ SPA_MAP = {
     "new_dostpdogpsguardian": ("APPLICATION", "Application"),
 }
 
+def uf_list_all_userfields(bx: BitrixClient, entity_id_param: str | None) -> list[dict]:
+    all_items: list[dict] = []
+    start = 0
+    max_iters = 200
+    while max_iters > 0:
+        max_iters -= 1
+        params: dict[str, object] = {"moduleId": "crm"}
+        if entity_id_param:
+            params["entityId"] = entity_id_param
+        if start:
+            params["start"] = start
+        res = bx.call("userfieldconfig.list", params) or {}
+        items: list[dict] = []
+        next_token = None
+        if isinstance(res, dict):
+            maybe = res.get("userFields") or res.get("fields") or res.get("items") or res.get("result")
+            if isinstance(maybe, list):
+                items = [x for x in maybe if isinstance(x, dict)]
+            elif isinstance(maybe, dict):
+                sub = maybe.get("userFields") or maybe.get("fields") or maybe.get("items")
+                if isinstance(sub, list):
+                    items = [x for x in sub if isinstance(x, dict)]
+            next_token = res.get("next")
+            if not next_token and isinstance(res.get("result"), dict):
+                next_token = res.get("result", {}).get("next")
+        elif isinstance(res, list):
+            items = [x for x in res if isinstance(x, dict)]
+            next_token = None
+        else:
+            items = []
+            next_token = None
+        if not items:
+            break
+        all_items.extend(items)
+        if next_token is not None:
+            try:
+                start = int(next_token)
+                continue
+            except Exception:
+                pass
+        start = start + len(items)
+        if len(all_items) >= 10000:
+            break
+    return all_items
+
 
 def now_iso() -> str:
     return datetime.utcnow().replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -765,14 +810,14 @@ def ensure_incident_core_fields(bx: BitrixClient, type_map: dict[str, int]) -> t
                 },
             )
         # reload and capture option IDs with pagination and global fallback
-        fields_full = list_all_userfields(entity_id)
+        fields_full = uf_list_all_userfields(bx, entity_id)
         found = None
         for f in fields_full:
             if _fname(f) == uf_code:
                 found = f
                 break
         if found is None:
-            all_fields = list_all_userfields(None)
+            all_fields = uf_list_all_userfields(bx, None)
             for f in all_fields:
                 if _fname(f) == uf_code:
                     found = f

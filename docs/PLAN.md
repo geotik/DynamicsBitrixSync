@@ -29,6 +29,7 @@
   - Run: `BITRIX_WEBHOOK_URL=... python scripts/setup_service_order_fields.py --db ./sync.db --debug-enums`
 
 **Completed**
+- Build Application SPA sync script with name/filter/limit/skip controls (2025-09-28).
 - Ensure Incident SPA exists and cache `type_id` in `bitrix_types`.
 - Create Company/Contact old_* user fields.
 - Create Incident SPA fields: `TICKETNUMBER`, `DESCRIPTION`.
@@ -43,6 +44,8 @@
  - Application: enum options persisted (statecode/server/maps/migratedto/archivelength) with robust label matching and paginated fetch.
  - SIM Contract (new_umowasimabonament): fields mapped and enum options persisted using paginated userfield search and userfieldconfig.get fallback; ensured DB commits after mapping upserts.
  - Device (new_urzdzenie): fields mapped and enum options persisted (pagination + get fallback + order-based mapping); DB commits ensured.
+ - Company sync: fixed INDUSTRY and COMPANY_TYPE mapping via crm.status.list (ID→STATUS_ID), set NIP (UF_CRM_1758281597) correctly, and mapped bank account codes (100000000→mBank, 100000001→PKO).
+ - Added owner mapping (ownerid→assignedById/ASSIGNED_BY_ID) across sync scripts: Applications, Monitoring, SIM, Device, Vehicle, Service Order, Serviceman, Model, Manufacturer, Incident.
 
 **Backlog / Ideas**
 - Support additional SPA entities beyond Incident (e.g., devices, SIMs, service orders).

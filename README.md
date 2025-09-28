@@ -17,6 +17,7 @@
     - Model fields: `python scripts/setup_model_fields.py`
     - Serviceman fields: `python scripts/setup_serviceman_fields.py`
     - SIM Contract fields: `python scripts/setup_sim_contract_fields.py`
+    - Monitoring Contract fields: `python scripts/setup_monitoring_contract_fields.py`
     - Service Order fields: `python scripts/setup_service_order_fields.py`
     - Application fields: `python scripts/setup_application_fields.py`
     - Orchestrated run with timing: `python scripts/setup_all.py --parts spa,incident_core,incident_relations`
