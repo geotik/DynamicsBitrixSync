@@ -251,7 +251,9 @@ def ensure_spa_types_only(bx: BitrixClient) -> dict[str, int]:
             continue
         type_map[logical] = int(type_id)
 
-    # enable minimal flags
+    # enable minimal flags; control client binding per logical type
+    # Disable client binding for: serviceman, model, manufacturer (Device should be linked to company)
+    client_enabled_false = {"new_instalator", "new_model", "new_producentnew"}
     for logical, type_id in type_map.items():
         try:
             print(f"[setup] Enabling SPA flags for {logical} (id={type_id})")
@@ -263,6 +265,8 @@ def ensure_spa_types_only(bx: BitrixClient) -> dict[str, int]:
                         "isUseInUserfieldEnabled": "Y",
                         "isCategoriesEnabled": "Y",
                         "isStagesEnabled": "Y",
+                        # Enable core client binding (companyId/contactId) only for allowed types
+                        "isClientEnabled": "N" if logical in client_enabled_false else "Y",
                     },
                 },
             )
@@ -285,6 +289,9 @@ def ensure_all_spa_flags(bx: BitrixClient) -> None:
     except Exception as e:
         print(f"Failed to list SPA types for flag update: {e}")
         return
+    # Map code->logical for selective client binding
+    code_to_logical = {code: logical for logical, (code, _title) in SPA_MAP.items()}
+    client_enabled_false = {"new_instalator", "new_model", "new_producentnew"}
     for t in types:
         tid = t.get("id") or t.get("typeId")
         code = t.get("code") or t.get("title") or str(tid)
@@ -299,6 +306,7 @@ def ensure_all_spa_flags(bx: BitrixClient) -> None:
                         "isUseInUserfieldEnabled": "Y",
                         "isCategoriesEnabled": "Y",
                         "isStagesEnabled": "Y",
+                        "isClientEnabled": "N" if code_to_logical.get(code) in client_enabled_false else "Y",
                     },
                 },
             )

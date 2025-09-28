@@ -110,28 +110,37 @@ def build_fields(
             val = fallback_modifiedon
         if val is None:
             continue
+        def _spa_field_key(code: str) -> str:
+            if isinstance(code, str) and code.startswith("UF_CRM_"):
+                tail = code[7:]
+                parts = tail.split("_", 1)
+                if len(parts) == 2:
+                    type_id, rest = parts
+                    return f"ufCrm{type_id}_{rest.lower()}"
+                return "ufCrm" + tail.lower()
+            return code
         if ftype == "string":
-            fields[uf_code] = str(val)
+            fields[_spa_field_key(uf_code)] = str(val)
         elif ftype in ("datetime", "date"):
-            fields[uf_code] = str(val)
+            fields[_spa_field_key(uf_code)] = str(val)
         elif ftype == "boolean":
             s = str(val).strip().lower()
-            fields[uf_code] = "Y" if s in ("1", "y", "yes", "true", "t") else "N"
+            fields[_spa_field_key(uf_code)] = "Y" if s in ("1", "y", "yes", "true", "t") else "N"
         elif ftype == "integer":
             try:
-                fields[uf_code] = int(val)
+                fields[_spa_field_key(uf_code)] = int(val)
             except Exception:
                 pass
         elif ftype == "money":
             try:
-                fields[uf_code] = str(float(val))
+                fields[_spa_field_key(uf_code)] = str(float(val))
             except Exception:
-                fields[uf_code] = str(val)
+                fields[_spa_field_key(uf_code)] = str(val)
         elif ftype == "enumeration":
             em = enum_map.get(source) or {}
             key = str(val).replace(" ", "")
             if key in em:
-                fields[uf_code] = int(em[key])
+                fields[_spa_field_key(uf_code)] = int(em[key])
         # No crm relations for Model in current field set
     return fields
 

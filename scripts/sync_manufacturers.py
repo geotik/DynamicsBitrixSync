@@ -88,6 +88,15 @@ def build_fields(
     else:
         fields["title"] = f"Manufacturer {data.get('id') or ''}".strip()
 
+    def _spa_field_key(code: str) -> str:
+        if isinstance(code, str) and code.startswith("UF_CRM_"):
+            tail = code[7:]
+            parts = tail.split("_", 1)
+            if len(parts) == 2:
+                type_id, rest = parts
+                return f"ufCrm{type_id}_{rest.lower()}"
+            return "ufCrm" + tail.lower()
+        return code
     for source, (uf_code, ftype) in mapping.items():
         val = data.get(source)
         if source == "createdon" and val is None:
@@ -97,7 +106,7 @@ def build_fields(
         if val is None:
             continue
         if ftype in ("string", "datetime", "date"):
-            fields[uf_code] = str(val)
+            fields[_spa_field_key(uf_code)] = str(val)
     return fields
 
 

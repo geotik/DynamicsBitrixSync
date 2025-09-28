@@ -104,6 +104,16 @@ def to_bool_flag(v: Any) -> str:
     return "Y" if s in ("1", "y", "yes", "true", "t") else "N"
 
 
+def _spa_field_key(code: str) -> str:
+    if isinstance(code, str) and code.startswith("UF_CRM_"):
+        tail = code[7:]
+        parts = tail.split("_", 1)
+        if len(parts) == 2:
+            type_id, rest = parts
+            return f"ufCrm{type_id}_{rest.lower()}"
+        return "ufCrm" + tail.lower()
+    return code
+
 def fetch_refs(conn: sqlite3.Connection, from_entity: str, from_id: str) -> Dict[str, Tuple[str, str]]:
     refs: Dict[str, Tuple[str, str]] = {}
     rows = conn.execute(
@@ -184,42 +194,42 @@ def build_fields(
             if to_entity in ("account", "company"):
                 co_id = get_bitrix_id(conn, "account", to_id)
                 if co_id:
-                    fields[bitrix_field] = f"CO_{int(co_id)}"
+                    fields[_spa_field_key(bitrix_field)] = f"CO_{int(co_id)}"
             elif to_entity in ("contact",):
                 c_id = get_bitrix_id(conn, "contact", to_id)
                 if c_id:
                     # responsiblecontactid is multiple; Bitrix supports arrays, but single string is accepted
-                    fields[bitrix_field] = f"C_{int(c_id)}"
+                    fields[_spa_field_key(bitrix_field)] = f"C_{int(c_id)}"
             else:
                 type_id = dynamic_type_map.get(to_entity)
                 di = get_bitrix_id(conn, to_entity, to_id)
                 if type_id and di:
-                    fields[bitrix_field] = f"DYNAMIC_{int(type_id)}:{int(di)}"
+                    fields[_spa_field_key(bitrix_field)] = f"DYNAMIC_{int(type_id)}:{int(di)}"
             continue
 
         if val is None:
             continue
         if ftype == "string":
-            fields[bitrix_field] = str(val)
+            fields[_spa_field_key(bitrix_field)] = str(val)
         elif ftype in ("datetime", "date"):
-            fields[bitrix_field] = str(val)
+            fields[_spa_field_key(bitrix_field)] = str(val)
         elif ftype == "boolean":
-            fields[bitrix_field] = to_bool_flag(val)
+            fields[_spa_field_key(bitrix_field)] = to_bool_flag(val)
         elif ftype == "integer":
             try:
-                fields[bitrix_field] = int(val)
+                fields[_spa_field_key(bitrix_field)] = int(val)
             except Exception:
                 pass
         elif ftype == "money":
             try:
-                fields[bitrix_field] = str(float(val))
+                fields[_spa_field_key(bitrix_field)] = str(float(val))
             except Exception:
-                fields[bitrix_field] = str(val)
+                fields[_spa_field_key(bitrix_field)] = str(val)
         elif ftype == "enumeration":
             em = enum_map.get(source) or {}
             key = str(val).replace(" ", "")
             if key in em:
-                fields[bitrix_field] = int(em[key])
+                fields[_spa_field_key(bitrix_field)] = int(em[key])
     return fields
 
 

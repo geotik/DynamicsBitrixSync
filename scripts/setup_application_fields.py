@@ -180,6 +180,8 @@ def ensure_application_fields(bx: BitrixClient, type_map: Dict[str, int], *, deb
 
     # Date
     add_date("EXPIREDATE", "expiredate", "new_expiredate")
+    # Next invoice/payment date (new_datanastpnejfaktury)
+    add_date("NEXTINVOICE", "nextinvoicedate", "new_datanastpnejfaktury")
 
     # Enumerations
     enum_items: Dict[str, List[Tuple[int, str, int]]] = {}

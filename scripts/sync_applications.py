@@ -136,6 +136,22 @@ def to_bool_flag(v: Any) -> str:
     return "Y" if s in ("1", "y", "yes", "true", "t") else "N"
 
 
+def _spa_field_key(code: str) -> str:
+    """Translate UF code to crm.item.* payload key.
+
+    Example: 'UF_CRM_30_APPNAME' -> 'ufCrm30_appname'
+    Leaves non-UF codes intact (e.g., 'companyId', 'contactId').
+    """
+    if isinstance(code, str) and code.startswith("UF_CRM_"):
+        tail = code[7:]
+        parts = tail.split("_", 1)
+        if len(parts) == 2:
+            type_id, rest = parts
+            return f"ufCrm{type_id}_{rest.lower()}"
+        return "ufCrm" + tail.lower()
+    return code
+
+
 def build_fields(
     data: Dict[str, Any],
     mapping: Dict[str, Tuple[str, str]],
@@ -173,16 +189,16 @@ def build_fields(
             if to_entity in ("account", "company"):
                 co_id = get_bitrix_id(conn, "account", to_id)
                 if co_id:
-                    fields[uf_code] = f"CO_{int(co_id)}"
+                    fields[_spa_field_key(uf_code)] = f"CO_{int(co_id)}"
             elif to_entity in ("contact",):
                 c_id = get_bitrix_id(conn, "contact", to_id)
                 if c_id:
-                    fields[uf_code] = f"C_{int(c_id)}"
+                    fields[_spa_field_key(uf_code)] = f"C_{int(c_id)}"
             else:
                 type_id = dynamic_type_map.get(to_entity)
                 di = get_bitrix_id(conn, to_entity, to_id)
                 if type_id and di:
-                    fields[uf_code] = f"DYNAMIC_{int(type_id)}:{int(di)}"
+                    fields[_spa_field_key(uf_code)] = f"DYNAMIC_{int(type_id)}:{int(di)}"
             continue
 
         if val is None:
@@ -191,26 +207,26 @@ def build_fields(
         if ftype == "string":
             sval = str(val).strip()
             if sval:
-                fields[uf_code] = sval
+                fields[_spa_field_key(uf_code)] = sval
         elif ftype in ("datetime", "date"):
-            fields[uf_code] = str(val)
+            fields[_spa_field_key(uf_code)] = str(val)
         elif ftype == "boolean":
-            fields[uf_code] = to_bool_flag(val)
+            fields[_spa_field_key(uf_code)] = to_bool_flag(val)
         elif ftype == "integer":
             try:
-                fields[uf_code] = int(val)
+                fields[_spa_field_key(uf_code)] = int(val)
             except Exception:
                 pass
         elif ftype == "money":
             try:
-                fields[uf_code] = str(float(val))
+                fields[_spa_field_key(uf_code)] = str(float(val))
             except Exception:
-                fields[uf_code] = str(val)
+                fields[_spa_field_key(uf_code)] = str(val)
         elif ftype == "enumeration":
             em = enum_map.get(source) or {}
             key = str(val).replace(" ", "")
             if key in em:
-                fields[uf_code] = int(em[key])
+                fields[_spa_field_key(uf_code)] = int(em[key])
     return fields
 
 
@@ -240,6 +256,11 @@ def main(argv=None) -> int:
     if not type_id:
         print("[error] Application type_id not found. Run setup_application_fields.py first.")
         return 3
+    else:
+        try:
+            print(f"[info] Application entityTypeId={int(type_id)}")
+        except Exception:
+            print(f"[info] Application entityTypeId={type_id}")
 
     mapping = load_field_map(conn, logical)
     enum_map = load_enum_map(conn, logical)
@@ -288,6 +309,89 @@ def main(argv=None) -> int:
         print(f"[info] Starting at global index {args.skip + 1} (skip={args.skip})")
 
     processed = created = updated = 0
+    batch_size = int(os.getenv("BITRIX_BATCH_SIZE", "50"))
+    pending: list[dict] = []
+
+    def flush_batch():
+        nonlocal created, updated
+        if not pending:
+            return
+        commands: Dict[str, str] = {}
+        key_map: Dict[str, dict] = {}
+        for i, item in enumerate(pending):
+            k = f"i{i}"
+            key_map[k] = item
+            if item.get("existing_id"):
+                cmd = BitrixClient.build_cmd(
+                    "crm.item.update",
+                    {
+                        "entityTypeId": int(type_id),
+                        "id": int(item["existing_id"]),
+                        "fields": item["fields"],
+                    },
+                )
+            else:
+                cmd = BitrixClient.build_cmd(
+                    "crm.item.add",
+                    {"entityTypeId": int(type_id), "fields": item["fields"]},
+                )
+            commands[k] = cmd
+        # Use raw batch to capture per-call errors as well
+        chunks = bx.batch_raw(commands)
+        ok_map: Dict[str, object] = {}
+        err_map: Dict[str, object] = {}
+        for ch in chunks:
+            # batch_raw returns the top-level 'result' object for the batch call
+            # which contains 'result' and 'result_error' maps keyed by our command keys
+            if isinstance(ch, dict):
+                ok_part = ch.get("result") or {}
+                err_part = ch.get("result_error") or {}
+                if isinstance(ok_part, dict):
+                    ok_map.update(ok_part)
+                if isinstance(err_part, dict):
+                    err_map.update(err_part)
+        # Process results
+        for k, item in key_map.items():
+            rid = item["rid"]
+            if item.get("existing_id"):
+                if k in ok_map:
+                    updated += 1
+                    item["new_id_out"] = int(item["existing_id"])
+                    print(f"[ok] idx={item['idx']} updated Application old_id={rid} -> bitrix_id={item['new_id_out']}")
+                else:
+                    print(f"[batch-warn] idx={item['idx']} update failed for old_id={rid}: {err_map.get(k)}")
+                continue
+            # add path
+            r = ok_map.get(k)
+            if r is None:
+                print(f"[batch-warn] idx={item['idx']} create failed for old_id={rid}: {err_map.get(k)}")
+                continue
+            if isinstance(r, dict):
+                new_id = r.get("item", {}).get("id") or r.get("result") or r.get("id")
+            else:
+                new_id = r
+            try:
+                new_id = int(new_id)
+            except Exception:
+                print(f"[batch-warn] idx={item['idx']} unexpected add result for old_id={rid}: {r}")
+                continue
+            created += 1
+            item["new_id_out"] = new_id
+            print(f"[ok] idx={item['idx']} created Application old_id={rid} -> bitrix_id={new_id}")
+        # persist DB updates for items having new_id_out
+        for item in pending:
+            if "new_id_out" not in item:
+                continue
+            conn.execute(
+                """
+                UPDATE entities
+                   SET bitrix_id=?, bitrix_entity='dynamic', bitrix_type_id=?, bitrix_last_sync=?
+                 WHERE id=?
+                """,
+                (str(int(item["new_id_out"])), int(type_id), now_iso(), item["rid"]),
+            )
+        pending.clear()
+
     for offset, (rid, data_json, crm_createdon, crm_modifiedon, bitrix_id) in enumerate(rows, start=1):
         idx = args.skip + offset
         try:
@@ -322,6 +426,16 @@ def main(argv=None) -> int:
             refs=refs,
             conn=conn,
         )
+        # Also bind Company via core client field so Application appears in Company dependencies
+        if "new_uytkownikaid" in refs:
+            to_entity, to_id = refs["new_uytkownikaid"]
+            if to_entity in ("account", "company"):
+                co_id = get_bitrix_id(conn, "account", to_id)
+                if co_id:
+                    fields["companyId"] = int(co_id)
+        # Ensure title exists (Bitrix often requires it)
+        if "title" not in fields or not str(fields.get("title") or "").strip():
+            fields["title"] = f"Application {rid}"
         # Owner -> assignedById for SPA items
         owner = data.get("ownerid")
         owner_guid = owner.get("id") if isinstance(owner, dict) else owner
@@ -341,50 +455,18 @@ def main(argv=None) -> int:
             )
             continue
 
-        if existing_id:
-            try:
-                bx.call(
-                    "crm.item.update",
-                    {"entityTypeId": int(type_id), "id": int(existing_id), "fields": fields},
-                )
-            except BitrixError as e:
-                print(f"[error] idx={idx} Application update failed: old_id={rid} err={e}")
-                print(f"[hint] To retry this row use --skip {idx - 1}; to skip it use --skip {idx}")
-                continue
-            updated += 1
-            new_id = int(existing_id)
-            print(f"[ok] idx={idx} updated Application old_id={rid} -> bitrix_id={new_id}")
-        else:
-            try:
-                res = bx.call(
-                    "crm.item.add",
-                    {"entityTypeId": int(type_id), "fields": fields},
-                )
-            except BitrixError as e:
-                print(f"[error] idx={idx} Application create failed: old_id={rid} err={e}")
-                print(f"[hint] To retry this row use --skip {idx - 1}; to skip it use --skip {idx}")
-                continue
-            if isinstance(res, dict):
-                new_id = (
-                    res.get("item", {}).get("id")
-                    or res.get("result")
-                    or res.get("id")
-                )
-            else:
-                new_id = res
-            new_id = int(new_id)
-            created += 1
-            print(f"[ok] idx={idx} created Application old_id={rid} -> bitrix_id={new_id}")
+        # Queue in batch
+        pending.append({
+            "idx": idx,
+            "rid": rid,
+            "existing_id": int(existing_id) if existing_id else None,
+            "fields": fields,
+        })
+        if len(pending) >= batch_size:
+            flush_batch()
 
-        conn.execute(
-            """
-            UPDATE entities
-               SET bitrix_id=?, bitrix_entity='dynamic', bitrix_type_id=?, bitrix_last_sync=?
-             WHERE id=?
-            """,
-            (str(new_id), int(type_id), now_iso(), rid),
-        )
-
+    # Flush remaining
+    flush_batch()
     conn.commit()
     print(f"[done] Applications processed={processed}, created={created}, updated={updated}")
     return 0

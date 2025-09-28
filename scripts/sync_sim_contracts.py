@@ -96,6 +96,18 @@ def to_bool_flag(v: Any) -> str:
     return "Y" if s in ("1", "y", "yes", "true", "t") else "N"
 
 
+def _spa_field_key(code: str) -> str:
+    """Translate UF code to crm.item payload key: UF_CRM_<typeId>_<FIELD> -> ufCrm<typeId>_<field>."""
+    if isinstance(code, str) and code.startswith("UF_CRM_"):
+        tail = code[7:]
+        parts = tail.split("_", 1)
+        if len(parts) == 2:
+            type_id, rest = parts
+            return f"ufCrm{type_id}_{rest.lower()}"
+        return "ufCrm" + tail.lower()
+    return code
+
+
 def fetch_refs(conn: sqlite3.Connection, from_entity: str, from_id: str) -> Dict[str, Tuple[str, str]]:
     refs: Dict[str, Tuple[str, str]] = {}
     rows = conn.execute(
@@ -133,6 +145,15 @@ def build_fields(
     fallback_modifiedon: Optional[str],
 ) -> Dict[str, Any]:
     fields: Dict[str, Any] = {}
+    def _spa_field_key(code: str) -> str:
+        if isinstance(code, str) and code.startswith("UF_CRM_"):
+            tail = code[7:]
+            parts = tail.split("_", 1)
+            if len(parts) == 2:
+                type_id, rest = parts
+                return f"ufCrm{type_id}_{rest.lower()}"
+            return "ufCrm" + tail.lower()
+        return code
     for source, (uf_code, ftype) in mapping.items():
         val = data.get(source)
         # Fallbacks for createdon/modifiedon if not in payload
@@ -143,16 +164,16 @@ def build_fields(
         if val is None:
             continue
         if ftype == "string":
-            fields[uf_code] = str(val)
+            fields[_spa_field_key(uf_code)] = str(val)
         elif ftype == "datetime" or ftype == "date":
-            fields[uf_code] = str(val)
+            fields[_spa_field_key(uf_code)] = str(val)
         elif ftype == "boolean":
-            fields[uf_code] = to_bool_flag(val)
+            fields[_spa_field_key(uf_code)] = to_bool_flag(val)
         elif ftype == "enumeration":
             em = enum_map.get(source) or {}
             key = str(val).replace(" ", "")
             if key in em:
-                fields[uf_code] = int(em[key])
+                fields[_spa_field_key(uf_code)] = int(em[key])
         # Skip crm/money here for SIM (crm relations handled after using entity_references)
     return fields
 
@@ -160,7 +181,9 @@ def build_fields(
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Sync SIM Contracts (new_umowasimabonament) to Bitrix SPA")
     ap.add_argument("--db", default=os.getenv("DB_PATH", "./sync.db"), help="SQLite DB path")
-    ap.add_argument("--limit", type=int, default=500, help="Max SIMs to process")
+    ap.add_argument("--limit", type=int, default=500, help="Max SIMs to process; 0 means unlimited")
+    ap.add_argument("--skip", type=int, default=0, help="Skip this many rows (ORDER BY id)")
+    ap.add_argument("--name", help="Case-insensitive substring to match in JSON (e.g., MSISDN)")
     ap.add_argument("--only-missing", action="store_true", help="Only create records with no bitrix_id (default)")
     ap.add_argument("--include-updates", action="store_true", help="Also update records with existing bitrix_id")
     ap.add_argument("--dry-run", action="store_true", help="No writes to Bitrix")
@@ -208,18 +231,107 @@ def main(argv=None) -> int:
     params = [logical]
     if args.only_missing and not args.include_updates:
         where.append("(bitrix_id IS NULL OR bitrix_id='')")
-    sql = f"SELECT id, data, crm_createdon, crm_modifiedon, bitrix_id FROM entities WHERE {' AND '.join(where)} LIMIT ?"
-    params.append(args.limit)
-    rows = conn.execute(sql, params).fetchall()
-    print(f"[info] Loaded {len(rows)} SIM rows to process")
+    if args.name:
+        where.append("data LIKE ?")
+        params.append(f"%{args.name}%")
+    base_sql = f"SELECT id, data, crm_createdon, crm_modifiedon, bitrix_id FROM entities WHERE {' AND '.join(where)} ORDER BY id"
+    if args.limit and args.limit > 0:
+        sql = base_sql + " LIMIT ? OFFSET ?"
+        params.extend([args.limit, args.skip])
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        print(f"[info] Loaded {len(rows)} SIM rows to process (limit={args.limit}, skip={args.skip})")
+    else:
+        sql = base_sql + " LIMIT -1 OFFSET ?"
+        params.append(args.skip)
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        print(f"[info] Loaded {len(rows)} SIM rows to process (unlimited, skip={args.skip})")
 
     processed = created = updated = 0
-    for rid, data_json, crm_createdon, crm_modifiedon, bitrix_id in rows:
+    batch_size = int(os.getenv("BITRIX_BATCH_SIZE", "50"))
+    pending: list[dict] = []
+
+    def flush_batch():
+        nonlocal created, updated
+        if not pending:
+            return
+        commands: Dict[str, str] = {}
+        key_map: Dict[str, dict] = {}
+        for i, item in enumerate(pending):
+            k = f"i{i}"
+            key_map[k] = item
+            if item.get("existing_id"):
+                cmd = BitrixClient.build_cmd(
+                    "crm.item.update",
+                    {"entityTypeId": int(type_id), "id": int(item["existing_id"]), "fields": item["fields"]},
+                )
+            else:
+                cmd = BitrixClient.build_cmd(
+                    "crm.item.add",
+                    {"entityTypeId": int(type_id), "fields": item["fields"]},
+                )
+            commands[k] = cmd
+        chunks = bx.batch_raw(commands)
+        ok_map: Dict[str, object] = {}
+        err_map: Dict[str, object] = {}
+        for ch in chunks:
+            if isinstance(ch, dict):
+                ok_part = ch.get("result") or {}
+                err_part = ch.get("result_error") or {}
+                if isinstance(ok_part, dict):
+                    ok_map.update(ok_part)
+                if isinstance(err_part, dict):
+                    err_map.update(err_part)
+        # Interpret results
+        for k, item in key_map.items():
+            rid = item["rid"]
+            if item.get("existing_id"):
+                if k in ok_map:
+                    updated += 1
+                    item["new_id_out"] = int(item["existing_id"])
+                    print(f"[ok] idx={item['idx']} updated SIM old_id={rid} -> bitrix_id={item['new_id_out']}")
+                else:
+                    print(f"[batch-warn] idx={item['idx']} update failed for SIM old_id={rid}: {err_map.get(k)}")
+                continue
+            r = ok_map.get(k)
+            if r is None:
+                print(f"[batch-warn] idx={item['idx']} create failed for SIM old_id={rid}: {err_map.get(k)}")
+                continue
+            if isinstance(r, dict):
+                new_id = r.get("item", {}).get("id") or r.get("result") or r.get("id")
+            else:
+                new_id = r
+            try:
+                new_id = int(new_id)
+            except Exception:
+                print(f"[batch-warn] idx={item['idx']} unexpected add result for SIM old_id={rid}: {r}")
+                continue
+            created += 1
+            item["new_id_out"] = new_id
+            print(f"[ok] idx={item['idx']} created SIM old_id={rid} -> bitrix_id={new_id}")
+        # Persist DB updates
+        for item in pending:
+            if "new_id_out" not in item:
+                continue
+            conn.execute(
+                """
+                UPDATE entities
+                   SET bitrix_id=?, bitrix_entity='dynamic', bitrix_type_id=?, bitrix_last_sync=?
+                 WHERE id=?
+                """,
+                (str(int(item["new_id_out"])), int(type_id), now_iso(), item["rid"]),
+            )
+        pending.clear()
+
+    for offset, (rid, data_json, crm_createdon, crm_modifiedon, bitrix_id) in enumerate(rows, start=1):
+        idx = args.skip + offset
         processed += 1
         try:
             data = json.loads(data_json)
         except Exception:
             data = {}
+        # Optional post-parse name filter to narrow matches
+        if args.name and args.name.lower() not in (data.get("new_msisdn", "") or "").lower():
+            continue
         existing_id = int(bitrix_id) if bitrix_id and str(bitrix_id).isdigit() else None
         if existing_id is None and uf_old_id:
             try:
@@ -249,14 +361,16 @@ def main(argv=None) -> int:
 
         # Handle CRM relation fields using extracted references when available
         refs = fetch_refs(conn, logical, rid)
-        # usedbycompany: new_zkimjestumowaid -> COMPANY
+        # usedbycompany: new_zkimjestumowaid -> COMPANY (UF link) + core companyId for dependencies
         if "new_zkimjestumowaid" in mapping and "new_zkimjestumowaid" in refs:
             uf_code, ftype = mapping["new_zkimjestumowaid"]
             to_entity, to_id = refs["new_zkimjestumowaid"]
             if to_entity in ("account", "company"):
                 co_id = get_bitrix_id(conn, "account", to_id)
                 if co_id:
-                    fields[uf_code] = f"CO_{int(co_id)}"
+                    fields[_spa_field_key(uf_code)] = f"CO_{int(co_id)}"
+                    # Also set core client binding so SIM appears under Company dependencies
+                    fields["companyId"] = int(co_id)
         # indevice: new_gdziezainstid -> DYNAMIC_<typeId>:<id>
         if device_type_id and "new_gdziezainstid" in mapping and "new_gdziezainstid" in refs:
             uf_code, ftype = mapping["new_gdziezainstid"]
@@ -264,40 +378,34 @@ def main(argv=None) -> int:
             if to_entity == "new_urzdzenie":
                 dev_id = get_bitrix_id(conn, "new_urzdzenie", to_id)
                 if dev_id:
-                    fields[uf_code] = f"DYNAMIC_{int(device_type_id)}:{int(dev_id)}"
+                    fields[_spa_field_key(uf_code)] = f"DYNAMIC_{int(device_type_id)}:{int(dev_id)}"
+
+        # Title is often required; use MSISDN or fallback to id
+        if not str(fields.get("title") or "").strip():
+            title = None
+            if isinstance(data.get("new_msisdn"), str) and data.get("new_msisdn").strip():
+                title = data.get("new_msisdn").strip()
+            elif isinstance(data.get("new_numerseryjnykarty"), str) and data.get("new_numerseryjnykarty").strip():
+                title = data.get("new_numerseryjnykarty").strip()
+            else:
+                title = f"SIM {rid}"
+            fields["title"] = title
 
         if args.dry_run:
-            print(f"[dry] {'update' if existing_id else 'create'} SIM old_id={rid} fields={list(fields.keys())}")
+            print(f"[dry] idx={idx} {'update' if existing_id else 'create'} SIM old_id={rid} fields={list(fields.keys())}")
             continue
 
-        if existing_id:
-            bx.call(
-                "crm.item.update",
-                {"entityTypeId": int(type_id), "id": int(existing_id), "fields": fields},
-            )
-            updated += 1
-            new_id = int(existing_id)
-        else:
-            res = bx.call(
-                "crm.item.add",
-                {"entityTypeId": int(type_id), "fields": fields},
-            )
-            if isinstance(res, dict):
-                new_id = res.get("item", {}).get("id") or res.get("result") or res.get("id")
-            else:
-                new_id = res
-            new_id = int(new_id)
-            created += 1
+        pending.append({
+            "idx": idx,
+            "rid": rid,
+            "existing_id": int(existing_id) if existing_id else None,
+            "fields": fields,
+        })
+        if len(pending) >= batch_size:
+            flush_batch()
 
-        conn.execute(
-            """
-            UPDATE entities
-               SET bitrix_id=?, bitrix_entity='dynamic', bitrix_type_id=?, bitrix_last_sync=?
-             WHERE id=?
-            """,
-            (str(new_id), int(type_id), now_iso(), rid),
-        )
-
+    # Flush remaining batch and commit
+    flush_batch()
     conn.commit()
     print(f"[done] SIMs processed={processed}, created={created}, updated={updated}")
     return 0
